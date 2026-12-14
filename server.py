@@ -364,6 +364,8 @@ def brew_detected(conn, family, source="auto", capsule=None, line=None) -> dict:
     queue it. The name is matched like a photo read, so 'Intenso' or a typo both work.
     A family the machine's line doesn't have (an Original Line machine reports no cup size at
     all) queues a pending without one, so the dashboard can offer the line's whole stock."""
+    if source in MAINTENANCE:  # a reported brew must not pose as an upkeep event
+        source = "auto"
     line = valid_line(line or machine_line(conn))
     if capsule:
         hit = match_capsule(conn, capsule, line)
@@ -409,7 +411,7 @@ def _queue_unknown(conn, line: str, source: str) -> dict:
 
 
 def resolve_pending(conn, capsule_id: int, brew_id: int | None = None) -> dict:
-    capsule = conn.execute("SELECT id, family, line FROM capsules WHERE id = ?",
+    capsule = conn.execute("SELECT id, name, family, line FROM capsules WHERE id = ?",
                            (capsule_id,)).fetchone()
     if capsule is None:
         raise ValueError("capsule not found")
@@ -446,7 +448,7 @@ def resolve_pending(conn, capsule_id: int, brew_id: int | None = None) -> dict:
     delta = dec(conn, capsule_id)
     conn.execute("UPDATE brews SET delta = ? WHERE id = ?", (delta, brew_id))
     conn.commit()
-    return {"action": "resolved", "capsule": capsule["family"]}
+    return {"action": "resolved", "capsule": capsule["name"]}
 
 
 def dismiss_pending(conn, brew_id: int) -> dict:
@@ -478,7 +480,8 @@ def undo_brew(conn, brew_id: int) -> dict:
 def set_brew_capsule(conn, brew_id: int, capsule_id: int) -> dict:
     """Reassign (or resolve) a brew to a different capsule, fixing the counts. The stored
     delta is the change actually applied to the capsule the brew now points at, so undoing it
-    never credits stock that was clamped away when the target was already empty."""
+    never credits stock that was clamped away when the target was already empty. A delta-0
+    brew (never charged anywhere) charges the target a full unit when it is moved on."""
     row = conn.execute("SELECT capsule_id, delta, source, line FROM brews WHERE id = ?",
                        (brew_id,)).fetchone()
     target = conn.execute("SELECT family, line FROM capsules WHERE id = ?",
@@ -497,8 +500,8 @@ def set_brew_capsule(conn, brew_id: int, capsule_id: int) -> dict:
     # claim the row before moving stock: a second request (double tap) must not apply the
     # same move again; the value read above is what this plan was based on
     claimed = conn.execute(
-        "UPDATE brews SET capsule_id = ?, family = ? WHERE id = ? AND capsule_id IS ?",
-        (capsule_id, target["family"], brew_id, row["capsule_id"]),
+        "UPDATE brews SET capsule_id = ?, family = ? WHERE id = ? AND capsule_id IS ? AND delta = ?",
+        (capsule_id, target["family"], brew_id, row["capsule_id"], row["delta"]),
     ).rowcount
     if not claimed:
         raise ValueError("brew changed meanwhile")
@@ -507,8 +510,10 @@ def set_brew_capsule(conn, brew_id: int, capsule_id: int) -> dict:
         dec(conn, row["capsule_id"], -delta)  # give the unit back where it came from
     if row["capsule_id"] != capsule_id:
         # the target may be empty, in which case nothing leaves it; keep that applied delta
-        # so moving the brew back later cannot credit stock that was never consumed
-        delta = dec(conn, capsule_id, delta)
+        # so moving the brew back later cannot credit stock that was never consumed. A 0-delta
+        # brew was never charged anywhere (it was logged against an empty capsule), so charge
+        # the target now: the reassignment must actually move the brew's unit.
+        delta = dec(conn, capsule_id, row["delta"] or -1)
         conn.execute("UPDATE brews SET delta = ? WHERE id = ?", (delta, brew_id))
     conn.commit()
     return {"action": "reassigned"}
@@ -679,7 +684,9 @@ def vision_pick(image_data_url: str, candidates: list[dict], line: str = DEFAULT
     try:
         content = (fetch or _vision_content)(req)
     except Exception as err:  # noqa: BLE001 - vision is best-effort
-        return {"error": str(err)}
+        # the message can carry the backend host/port: keep it server-side (like /api/notify-test)
+        print(f"vision backend unreachable: {err}", file=sys.stderr)
+        return {"error": "vision backend unreachable"}
     if not isinstance(content, str):
         # an OpenAI-compatible backend may answer content:null (refusal, max_tokens) or a
         # parts list; the colour shortlist must survive that instead of a 400
@@ -1497,18 +1504,26 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/static/"):
             self._serve_static(url.path)
             return
-        if url.path == "/api/state":
-            self._send(200, current_state(self._conn()))
-            return
-        if url.path == "/api/stats":
-            self._send(200, brew_stats(self._conn()))
-            return
-        if url.path == "/api/languages":
-            self._send(200, available_languages())
-            return
-        if url.path == "/api/export":
-            self._send(200, export_data(self._conn()))
-            return
+        if url.path in ("/api/state", "/api/stats", "/api/export", "/api/languages"):
+            conn = None
+            try:
+                if url.path == "/api/state":
+                    conn = self._conn()
+                    self._send(200, current_state(conn))
+                elif url.path == "/api/stats":
+                    conn = self._conn()
+                    self._send(200, brew_stats(conn))
+                elif url.path == "/api/languages":
+                    self._send(200, available_languages())
+                else:
+                    conn = self._conn()
+                    self._send(200, export_data(conn))
+                return
+            except sqlite3.Error as err:  # e.g. 'database is locked' after busy_timeout
+                if conn is not None:
+                    conn.rollback()  # same shape as do_DELETE: keep the write lock free
+                self._send(503, {"error": str(err)})
+                return
         self._send(404, {"error": "not found"})
 
     def _serve_static(self, path: str):
@@ -1675,12 +1690,17 @@ class Handler(BaseHTTPRequestHandler):
     def _brew(self, conn, payload):
         capsule_id = int(payload["capsule_id"])
         delta = int(payload.get("delta", -1))
-        row = conn.execute("SELECT name, family FROM capsules WHERE id=?", (capsule_id,)).fetchone()
+        row = conn.execute("SELECT name, family, line FROM capsules WHERE id=?", (capsule_id,)).fetchone()
         if row is None:
             raise ValueError("capsule not found")
+        if payload.get("log") and row["line"] and row["line"] != machine_line(conn):
+            raise ValueError("capsule belongs to the other capsule system")
         delta = dec(conn, capsule_id, delta)  # what the count actually changed by (clamped at 0)
         if payload.get("log"):
-            log_brew(conn, capsule_id, row["family"], payload.get("source", "manual"), delta=delta)
+            source = payload.get("source", "manual")
+            if source in MAINTENANCE:  # a logged brew must not pose as an upkeep event
+                source = "manual"
+            log_brew(conn, capsule_id, row["family"], source, delta=delta)
         conn.commit()
         self._send(200, {"ok": True, "capsule": row["name"]})
 
@@ -1811,6 +1831,13 @@ def selftest() -> None:
         r = identify(conn, "#000000", "data:image/png;base64,aGk=")
         assert r["vision"] and r["vision"].get("error"), r["vision"]  # the backend was reached
 
+        # a failing fetch answers a generic error: the backend host/port stays server-side
+        def dead(req):
+            raise RuntimeError(f"cannot reach {g['VISION_BASE_URL']}/chat/completions")
+        r = identify(conn, "#000000", "data:image/png;base64,aGk=", fetch=dead)
+        assert r["vision"]["error"] == "vision backend unreachable", r["vision"]
+        assert "127.0.0.1" not in json.dumps(r["vision"]), r["vision"]
+
         # the happy path (reply parsing, the single-quote repair, the "the catalogue knows it
         # but you do not own it" hint) with a canned responder — still no network, and the
         # port-9 case above only ever proved the failure path
@@ -1872,6 +1899,7 @@ def selftest() -> None:
                             " ORDER BY id DESC LIMIT 1").fetchone()[0]
         resolved = resolve_pending(conn, melozio, pend)
         assert resolved["action"] == "resolved" and resolved["capsule"], resolved
+        assert resolved["capsule"] == "Melozio", resolved  # the capsule's name, not its family
 
         # count never goes below zero, and a multi-capsule family stays pending
         conn.execute("UPDATE capsules SET count = 0")
@@ -2598,9 +2626,22 @@ def selftest() -> None:
         bid = log_brew(conn, empty_a, "Mug", "manual", delta=dec(conn, empty_a, -1))
         conn.commit()
         set_brew_capsule(conn, bid, empty_b)  # nothing can leave B, so the brew turns neutral
-        set_brew_capsule(conn, bid, empty_a)  # and moving back must not invent a unit
+        set_brew_capsule(conn, bid, empty_a)  # moving back re-charges one to A, never invents one
         assert conn.execute("SELECT count FROM capsules WHERE id=?", (empty_b,)).fetchone()[0] == 0
-        assert conn.execute("SELECT count FROM capsules WHERE id=?", (empty_a,)).fetchone()[0] == 2
+        assert conn.execute("SELECT count FROM capsules WHERE id=?", (empty_a,)).fetchone()[0] == 1
+
+        # a delta-0 brew logged against an empty capsule is still one consumed unit when it
+        # is corrected: reassigning it to a stocked capsule takes that unit from the target
+        empty_bid = log_brew(conn, empty_b, "Mug", "manual", delta=dec(conn, empty_b, -1))
+        assert conn.execute("SELECT delta FROM brews WHERE id=?", (empty_bid,)).fetchone()[0] == 0
+        conn.execute("UPDATE capsules SET count = 3 WHERE id = ?", (empty_b,))
+        conn.commit()
+        set_brew_capsule(conn, empty_bid, empty_a)
+        assert conn.execute("SELECT count FROM capsules WHERE id=?", (empty_a,)).fetchone()[0] == 0
+        assert conn.execute("SELECT count FROM capsules WHERE id=?", (empty_b,)).fetchone()[0] == 3
+        assert conn.execute("SELECT delta FROM brews WHERE id=?", (empty_bid,)).fetchone()[0] == -1
+        undo_brew(conn, empty_bid)
+        assert conn.execute("SELECT count FROM capsules WHERE id=?", (empty_a,)).fetchone()[0] == 1
 
         # a non-finite price cannot be ingested, and one already stored is repaired on start
         for bad in ('{"price": Infinity}', '{"price": NaN}'):
@@ -2694,6 +2735,49 @@ def selftest() -> None:
                           (pend_other,)).fetchone()[0] == other["id"]
         assert c2.execute("SELECT capsule_id FROM brews WHERE id=?",
                           (pend_mug,)).fetchone()[0] is None
+
+        # a logged brew on the other machine line's capsule is refused and changes nothing
+        # (a plain count adjust without logging stays allowed: it touches no brew history)
+        h8 = Handler.__new__(Handler)
+        h8._send = lambda *a, **k: None
+        ol = c2.execute("SELECT id FROM capsules WHERE line='original' ORDER BY name"
+                        " LIMIT 1").fetchone()[0]
+        c2.execute("UPDATE capsules SET count = 2 WHERE id = ?", (ol,))
+        c2.commit()
+        brews_before = c2.execute("SELECT COUNT(*) FROM brews").fetchone()[0]
+        try:
+            h8._brew(c2, {"capsule_id": ol, "log": True})
+            raise AssertionError("expected a cross-line logged brew to be refused")
+        except ValueError:
+            pass
+        c2.rollback()
+        assert c2.execute("SELECT count FROM capsules WHERE id=?", (ol,)).fetchone()[0] == 2
+        assert c2.execute("SELECT COUNT(*) FROM brews").fetchone()[0] == brews_before
+        h8._brew(c2, {"capsule_id": ol, "delta": 1, "source": ["junk"]})  # non-logged adjust still works
+        assert c2.execute("SELECT count FROM capsules WHERE id=?", (ol,)).fetchone()[0] == 3
+
+        # a sleeve restock adds a whole sleeve on top of the current stock, is logged as a
+        # restock (not a brew) and undoes exactly what it added
+        c2.execute("UPDATE capsules SET count = 5 WHERE id = ?", (cap["id"],))
+        c2.commit()
+        h8._brew(c2, {"capsule_id": cap["id"], "delta": 10, "log": True, "source": "restock"})
+        assert c2.execute("SELECT count FROM capsules WHERE id=?", (cap["id"],)).fetchone()[0] == 15
+        restock_row = c2.execute("SELECT id, delta, source FROM brews ORDER BY id DESC LIMIT 1").fetchone()
+        assert restock_row["delta"] == 10 and restock_row["source"] == "restock", dict(restock_row)
+        # part of the sleeve is used up; undoing the restock must not drive the count negative
+        c2.execute("UPDATE capsules SET count = count - 3 WHERE id = ?", (cap["id"],))
+        c2.commit()
+        assert c2.execute("SELECT count FROM capsules WHERE id=?", (cap["id"],)).fetchone()[0] == 12
+        undo_brew(c2, restock_row["id"])
+        assert c2.execute("SELECT count FROM capsules WHERE id=?", (cap["id"],)).fetchone()[0] == 2
+
+        # a client-chosen source from MAINTENANCE is neutralised into the endpoint's default:
+        # the row must not pose as upkeep (it would render without undo and refuse reassigning);
+        # only log_maintenance() may write such a source, so no new one may appear here
+        upkeep = c2.execute("SELECT COUNT(*) FROM brews WHERE source IN ('clean','descale')").fetchone()[0]
+        assert brew_detected(c2, cap["family"], "clean")["action"] == "decremented"
+        h8._brew(c2, {"capsule_id": cap["id"], "log": True, "source": "descale"})
+        assert c2.execute("SELECT COUNT(*) FROM brews WHERE source IN ('clean','descale')").fetchone()[0] == upkeep
 
         # dragging on one line keeps the other line's saved order
         v = [r[0] for r in c2.execute("SELECT id FROM capsules WHERE line='vertuo' ORDER BY id")]
@@ -2798,6 +2882,24 @@ def selftest() -> None:
         assert codes[-1] == 400, codes
         # a redirecting topic URL must not bounce the server to another host
         assert _NoRedirect().redirect_request(None, None, 302, "", {}, "http://x/") is None
+
+        # a sqlite failure on a GET route answers 503 JSON instead of dropping the connection
+        h10 = Handler.__new__(Handler)
+        sent = []
+        h10._send = lambda code, body=None, *a, **k: sent.append((code, body))
+        h10._api_gatekeeper = lambda: True
+        h10._conn = lambda: (_ for _ in ()).throw(RuntimeError("db down"))
+        h10.path = "/api/state"
+        try:
+            h10.do_GET()
+            raise AssertionError("a non-sqlite error must not be swallowed as a 503")
+        except RuntimeError:
+            pass
+        h10._conn = lambda: (_ for _ in ()).throw(
+            sqlite3.OperationalError("database is locked"))
+        h10.do_GET()
+        assert sent[-1][0] == 503 and isinstance(sent[-1][1], dict) \
+            and "locked" in sent[-1][1]["error"], sent[-1]
 
     # A palette lives in three places: the CSS block, the picker option and a theme.* string.
     # A half-added one renders an unstyled dashboard, so the three must agree.

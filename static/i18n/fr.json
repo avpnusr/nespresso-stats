@@ -74,6 +74,7 @@
     "maint.neverShort": "jamais",
 
     "card.addOne": "Ajouter une",
+    "card.restockSleeve": "Réapprovisionner +{n}",
     "card.removeOne": "Retirer une",
     "card.brew": "Préparer",
     "card.edit": "Modifier",

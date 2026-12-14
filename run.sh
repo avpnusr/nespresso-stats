@@ -4,6 +4,8 @@
 #   PORT=9000 PUID=1000 PGID=1000 ./run.sh
 #   VISION_BASE_URL=https://ollama.com/v1 VISION_MODEL=kimi-k3 VISION_API_KEY=… ./run.sh
 # Unset VISION_* variables keep the image defaults (a local Ollama on 127.0.0.1).
+# PUBLIC_HOST, TRUST_PROXY, AUTH_TOKEN and CATALOGUE_URL are passed on when set (an empty
+# CATALOGUE_URL turns the scanner pull off), same meaning as in docker-compose.yml.
 set -eu
 
 IMAGE=nespresso-stats
@@ -18,7 +20,11 @@ docker run -d --name "$NAME" \
     -e PGID="${PGID:-100}" \
     ${VISION_BASE_URL+-e VISION_BASE_URL="$VISION_BASE_URL"} \
     ${VISION_MODEL+-e VISION_MODEL="$VISION_MODEL"} \
-    ${VISION_API_KEY+-e VISION_API_KEY="$VISION_API_KEY"} \
+    ${VISION_API_KEY+-e VISION_API_KEY} \
+    ${PUBLIC_HOST+-e PUBLIC_HOST="$PUBLIC_HOST"} \
+    ${TRUST_PROXY+-e TRUST_PROXY="$TRUST_PROXY"} \
+    ${AUTH_TOKEN+-e AUTH_TOKEN} \
+    ${CATALOGUE_URL+-e CATALOGUE_URL="$CATALOGUE_URL"} \
     -v "$PWD/data:/data" \
     --restart unless-stopped \
     "$IMAGE"

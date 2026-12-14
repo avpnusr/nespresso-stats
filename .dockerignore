@@ -1,5 +1,7 @@
 .git
 .github
+.gitea
+.herdr-team
 __pycache__
 *.py[cod]
 data

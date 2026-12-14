@@ -117,6 +117,10 @@ scale, plus the coffee stats and recent activity lists](screenshot.png)
 - **Running low** list (per-capsule threshold) with one-tap restock to your
   sleeve size, and **🛒 Copy order list** — the reorder amounts, prices and
   total as clipboard text.
+- **Restock +10** on every capsule tile adds a bought sleeve in one tap (the
+  amount follows your sleeve size setting) and logs it, so it can be undone.
+  It *adds* a sleeve to what is in stock, while the Running low button *tops
+  up to* the sleeve size.
 - **Recent activity** lists brews and restocks; undo any entry or reassign a
   brew's capsule.
 - **Upkeep reminders** for cleaning (default every 10 days) and descaling
@@ -388,13 +392,13 @@ and reads its `language` field — drop the file in and it appears.
 
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/api/state` | — (`capsules`, `brews`, `pending`, `maintenance`, `machine`, `families`, and `known` — catalogue capsules not in your inventory, used to prefill the add dialog; `machine.ntfy_url` is masked; capsules can carry `store_price` when the store's current price moved, see Price watch) |
+| GET | `/api/state` | — (`capsules`, `brews`, `pending`, `maintenance`, `machine` — the settings, including `machine_line`, `lines`, `families`, `new_capsules` — scanner finds not yet in your inventory, and `known` — catalogue capsules not in your inventory, used to prefill the add dialog; `machine.ntfy_url` is masked; capsules can carry `store_price` when the store's current price moved, see Price watch) |
 | GET | `/api/stats` | — (raw brew/restock events for the stats view, scoped to the machine's line) |
-| GET | `/api/languages` | — (available UI translations, `[{code, label}]`) |
+| GET | `/api/languages` | — (available UI translations, `[{code, label, flag}]`) |
 | GET | `/api/export` | — (full JSON backup of capsules, brews, settings) |
 | POST | `/api/import` | a `/api/export` backup — replaces all data |
 | POST | `/api/notify-test` | `{url?}` — test push; a client-chosen `url` must be `ntfy.sh` (https) or localhost, anything else tests the saved topic (`{ok}` only — the failure detail stays server-side) |
-| POST | `/api/capsules` | `{id?, name, family, color, image, notes, count, price, threshold, intensity, special}` (`special` = limited-edition ★) |
+| POST | `/api/capsules` | `{id?, name, sku?, family, color, image, notes, count, price, threshold, intensity, special}` (`special` = limited-edition ★) |
 | DELETE | `/api/capsules?id=N` | — (409 if the capsule has brew history: set its count to 0 instead) |
 | POST | `/api/brew` | `{capsule_id, delta, log?, source?}` (delta `-1` = remove, `+1` = restock; `log:true` also records a brew, `source` defaults to `manual`) |
 | POST | `/api/brew-detected` | `{family?, capsule?, source?}` — `capsule` names the exact pod and wins; `family` alone falls back to the rule below |

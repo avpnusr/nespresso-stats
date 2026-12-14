@@ -294,7 +294,7 @@ let loadGen = 0;           // only the newest load() may apply its (possibly old
 
 const MAINT = { clean: { icon: "🧽" }, descale: { icon: "🧴" } };
 
-const sleeveSize = () => parseInt(state.machine.sleeve_size, 10) || 10;
+const sleeveSize = () => Math.max(1, parseInt(state.machine.sleeve_size, 10) || 10);
 const thresholdOf = (c) => (c.threshold ?? 2);
 const isLow = (c) => c.count <= thresholdOf(c);
 const dayKey = (d) => { const x = new Date(d); return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`; };
@@ -593,6 +593,7 @@ function render() {
         <button onclick="change(${c.id},-1)" title="${esc(t("card.removeOne"))}">−</button>
       </div>
       <div class="tools">
+        <button class="ghost" onclick="restockSleeve(${c.id})" ${restocking.has(c.id) ? "disabled" : ""}>${esc(t("card.restockSleeve", { n: sleeveSize() }))}</button>
         <button class="ghost" onclick="brew(${c.id})">${esc(t("card.brew"))}</button>
         <button class="ghost" onclick="openEditorById(${c.id})">${esc(t("card.edit"))}</button>
         <button class="ghost danger" onclick="remove(${c.id})">${esc(t("card.delete"))}</button>
@@ -788,6 +789,20 @@ async function refresh() {
 
 async function change(id, delta) { await api("/api/brew", "POST", { capsule_id: id, delta, log: false }); await load(); }
 async function brew(id) { await api("/api/brew", "POST", { capsule_id: id, delta: -1, log: true }); await load(); }
+const restocking = new Set();  // sleeve restocks in flight: the refresh must not re-enable a tap
+
+async function restockSleeve(id) {
+  if (restocking.has(id)) return;  // a second tap must not stack a second sleeve
+  restocking.add(id);  // before the await: a mid-request load() renders the button disabled
+  render();
+  try {
+    await api("/api/brew", "POST", { capsule_id: id, delta: sleeveSize(), log: true, source: "restock" });
+  } finally {
+    restocking.delete(id);
+  }
+  await load();  // after the release, or the fresh tile would come back disabled
+}
+
 async function restock(id) {
   const c = state.capsules.find((x) => x.id === id);
   const delta = sleeveSize() - c.count;
@@ -802,12 +817,10 @@ async function dismiss(brew_id) { await api("/api/dismiss", "POST", { brew_id })
 async function remove(id) {
   if (!confirm(t("confirm.delete"))) return;
   // A capsule with brew history is refused (409): its brews would lose their name and price.
-  const res = await fetch(`/api/capsules?id=${id}`, { method: "DELETE" });
-  if (res.ok) { await load(); return; }
-  let data = {};
-  try { data = await res.json(); } catch { data = {}; }
-  // 409 is the brew-history rule; anything else (locked db, auth) says what it is
-  reportError(res.status === 409 ? t("card.deleteBlocked") : (data.error || `HTTP ${res.status}`));
+  // api() sends the bearer token and has already reported the error; 409 is the brew-history rule
+  const res = await api(`/api/capsules?id=${id}`, "DELETE");
+  if (!res.error) { await load(); return; }
+  if (res.status === 409) reportError(t("card.deleteBlocked"));
 }
 
 function openBrewEditor(brewId) {
